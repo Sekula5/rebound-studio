@@ -1,0 +1,4 @@
+# Rebound Studio | Shiny web deployment
+This directory contains the server-based Shiny for Python app. app.py is the entry point. Visitors use a browser. Deploy this directory from a GitHub repository through Posit Connect Cloud (Publish → Shiny for Python; select app.py), or use an authenticated rsconnect environment with shinyapps.io. Install requirements.txt in the deployment environment. No workstation installation is required for the GitHub-to-Connect Cloud path.
+Sessions isolate all simulated and imported data. Download the analysis ZIP before disconnecting. Use its CSV files for Power BI. Server-side session files are temporary. The synthetic cohort starts at 100,000 trials.
+Landscapes opens with four DRI surfaces; Contact time (s) and Jump height (m) match the units in Brooks. Box labels denote effective drops, not rebound heights. Research prototype; curves are modelled.
