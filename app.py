@@ -12,7 +12,10 @@ from shiny import App, reactive, render, ui
 from model import LABELS, latest, publish, read_csv
 from mechanics import Attempt, DEFAULTS, FIELDS, chart
 from analysis_tools import ranks, result, report
-from charts import AXES, landscape, scatter
+from charts import AXES, BOUNDS, display_axis, landscape, scatter
+from model import metrics
+import plotly.graph_objects as go
+from math import isfinite
 
 HERE=Path(__file__).resolve().parent
 BASE=Path(os.environ.get("REBOUND_DATA_DIR",HERE/"exports")).resolve()
@@ -45,7 +48,8 @@ app_ui=ui.page_navbar(
     ui.nav_panel("Landscapes",view(pane(ui.h3("Drop-jump landscapes"),bar(sel("kind","View",{"surface":"3D surface","contour":"Contours","curve":"Cross-sections"},"surface"),sel("metric","Metric",LABELS,"dri"),sel("ax","X axis",AXES,"contact_ms"),ui.panel_conditional("input.kind !== 'curve'",sel("ay","Y axis",AXES,"jump_cm"))),
         bar(ui.input_slider("mass","Fixed mass (kg)",45,140,80),ui.input_slider("contact","Fixed contact (ms)",100,300,200),ui.input_slider("jump","Fixed rebound height (cm)",10,100,40)),
         ui.p("Sliders set the variables held constant. Four panels compare effective drops of 20, 30, 40 and 50 cm.",class_="smallprint"),
-        ui.output_ui("map_plot")))),
+        ui.p("Click a contour or surface to pin the same coordinates at every effective drop. In cross-sections, click a curve to select its X value."),
+        ui.output_ui("point_summary"),ui.output_ui("map_plot")))),
     ui.nav_panel("Data & export",view(pane(ui.h3("Cohort workspace"),sel("source","Active dataset for rankings, references and export",{"simulated":"Simulated trials","observed":"Measured trials"}),
         ui.panel_conditional("input.source === 'simulated'",bar(ui.input_numeric("thousands","Trials (thousands)",100,min=1,max=500,step=1),ui.input_numeric("seed","Seed",42,min=0,max=2147483647,step=1)),ui.input_action_button("generate","Generate and save",class_="btn-primary")),
         ui.panel_conditional("input.source === 'observed'",ui.input_file("csv","Measured trial summary CSV",accept=[".csv"]),bar(ui.input_action_button("load","Import and save",class_="btn-primary"),ui.download_button("template","Import template"))),
@@ -55,9 +59,43 @@ app_ui=ui.page_navbar(
         ui.p("Each athlete contributes one median per sport, sex, protocol and nominal box height. Percentiles are displayed for groups of at least 20 athletes."),ui.output_data_frame("norm_table")))),
     selected="Landscapes",title="Rebound Studio",header=ui.tags.style(STYLE),window_title="Rebound Studio",fillable=False)
 
-def chart_frame(fig):
-    doc=pio.to_html(fig,include_plotlyjs="/plotly/plotly.min.js",config={"responsive":True,"displaylogo":False},default_width="100%")
+def chart_frame(fig, post_script=None):
+    doc=pio.to_html(fig,post_script=post_script,include_plotlyjs="/plotly/plotly.min.js",config={"responsive":True,"displaylogo":False},default_width="100%")
     return ui.tags.iframe(srcdoc=doc,height=str(fig.layout.height+24),title="Interactive chart")
+
+def point_script(kind, x, y):
+    # srcdoc shares its origin with the parent Shiny session.
+    settings=json.dumps(dict(kind=kind,x=x,y=y))
+    return "const settings="+settings+";" + r"""
+    const graph=document.getElementById('{plot_id}');
+    const send=(x,y)=>{
+        const coords={[settings.x]:x};
+        if(settings.kind!=='curve') coords[settings.y]=y;
+        parent.Shiny.setInputValue('landscape_point',coords,{priority:'event'});
+    };
+    if(settings.kind==='contour'){
+        let down;
+        graph.addEventListener('pointerdown',e=>{down=[e.clientX,e.clientY]},true);
+        window.addEventListener('pointerup',e=>{
+            if(!down || e.button!==0 || Math.hypot(e.clientX-down[0],e.clientY-down[1])>5)return;
+            down=null;
+            const bounds=graph.getBoundingClientRect(),layout=graph._fullLayout;
+            for(let i=1;i<=4;i++){
+                const suffix=i===1?'':String(i);
+                const xAxis=layout['xaxis'+suffix],yAxis=layout['yaxis'+suffix];
+                const x=e.clientX-bounds.left-xAxis._offset,y=e.clientY-bounds.top-yAxis._offset;
+                if(x>=0 && x<=xAxis._length && y>=0 && y<=yAxis._length){
+                    send(xAxis.p2d(x),yAxis.p2d(y));break;
+                }
+            }
+        },true);
+    }else{
+        graph.on('plotly_click',event=>{
+            const p=event.points && event.points[0];
+            if(p && Number.isFinite(p.x) && Number.isFinite(p.y))send(p.x,p.y);
+        });
+    }
+    """
 
 def server(input, output, session):
     workspace = TemporaryDirectory(prefix="rebound-session-")
@@ -129,10 +167,76 @@ def server(input, output, session):
         p=snapshot()
         if not p:return "No measured trials yet. Download the template and import your CSV."
         info=json.loads((p/"manifest.json").read_text());return f"{info['trial_count']:,} trials · {info['athlete_count']:,} athletes · {p.parent}"
+    selected = reactive.value(None)
+
+    @reactive.effect
+    @reactive.event(input.landscape_point)
+    def pin_point():
+        msg = input.landscape_point()
+        if not isinstance(msg, dict):
+            return
+        if msg.get("clear") is True:
+            selected.set(None)
+            return
+        values = {}
+        for key, value in msg.items():
+            if key not in AXES or not isinstance(value, (int, float)) or not isfinite(value):
+                return
+            lower, upper = BOUNDS[key]
+            # Clicks arrive in display units. Fixed controls and the model use cm and ms.
+            raw = value / display_axis(key, 1)
+            values[key] = max(lower, min(upper, raw))
+        if values:
+            selected.set(values)
+
+    @reactive.calc
+    def pinned():
+        values = selected.get()
+        if not values:
+            return None
+        params = dict(mass_kg=input.mass(), contact_ms=input.contact(), jump_cm=input.jump())
+        axes = [input.ax()] if input.kind()=="curve" else [input.ax(), input.ay()]
+        for key in axes:
+            if key in values:
+                params[key] = values[key]
+        scores = [metrics(params["contact_ms"]/1000, params["jump_cm"]/100, drop/100,
+                          params["mass_kg"])[input.metric()] for drop in (20,30,40,50)]
+        return params, scores
+
+    @render.ui
+    def point_summary():
+        point = pinned()
+        if point is None:
+            return ui.div()
+        params, scores = point
+        return ui.div(ui.p(f"Pinned · {params['contact_ms']/1000:.3f} s contact · "
+                           f"{params['jump_cm']/100:.3f} m jump · {params['mass_kg']:.1f} kg"),
+            ui.div(*[ui.div(ui.tags.small(f"{d} cm drop"),ui.tags.b(f"{score:.3f}"))
+                     for d,score in zip((20,30,40,50),scores)],class_="kpi"),
+            ui.p(LABELS[input.metric()]),ui.tags.button("Clear point",type="button",class_="btn btn-default",
+                onclick="Shiny.setInputValue('landscape_point',{clear:true},{priority:'event'})"))
+
     @render.ui
     def map_plot():
-        try:return chart_frame(landscape(input.kind(),input.metric(),input.ax(),input.ay(),dict(mass_kg=input.mass(),contact_ms=input.contact(),jump_cm=input.jump())))
-        except ValueError as e:return ui.p(str(e))
+        kind,x,y=input.kind(),input.ax(),input.ay()
+        try:
+            fig=landscape(kind,input.metric(),x,y,dict(mass_kg=input.mass(),contact_ms=input.contact(),jump_cm=input.jump()))
+        except ValueError as e:
+            return ui.p(str(e))
+        point=pinned()
+        if point is not None:
+            params,scores=point
+            px,py=display_axis(x,params[x]),display_axis(y,params[y])
+            for i,value in enumerate(scores):
+                style=dict(mode="markers",showlegend=False,name=f"{20+10*i} cm drop",
+                           marker=dict(color="#00ecdf",size=8,line=dict(color="#13252a",width=2)))
+                if kind=="surface":
+                    fig.add_trace(go.Scatter3d(x=[px],y=[py],z=[value],**style),row=i//2+1,col=i%2+1)
+                elif kind=="contour":
+                    fig.add_trace(go.Scatter(x=[px],y=[py],**style),row=i//2+1,col=i%2+1)
+                else:
+                    fig.add_trace(go.Scatter(x=[px],y=[value],**style))
+        return chart_frame(fig, point_script(kind,x,y))
     @render.data_frame
     def preview():return render.DataGrid(data().head(100),height="280px")
     @reactive.effect
